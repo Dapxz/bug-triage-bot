@@ -6,7 +6,15 @@ function cleanValue(value) {
 
 function parseSetCommand(commandText) {
   const lines = commandText.split('\n').map((l) => l.trim()).filter(Boolean);
-  if (lines[0]?.toLowerCase() === 'set') lines.shift();
+  let explicitIssueKey = null;
+
+  if (lines[0]) {
+    const setHeaderMatch = lines[0].match(/^set(?:\s+([A-Za-z]+-\d+))?$/i);
+    if (setHeaderMatch) {
+      explicitIssueKey = setHeaderMatch[1] ? setHeaderMatch[1].toUpperCase() : null;
+      lines.shift();
+    }
+  }
 
   const fields = {};
   const fieldsNeedingPicker = [];
@@ -21,7 +29,7 @@ function parseSetCommand(commandText) {
     fields[key.trim().toLowerCase()] = cleanValue(rest.join(':').trim());
   }
 
-  return { fields, fieldsNeedingPicker };
+  return { explicitIssueKey, fields, fieldsNeedingPicker };
 }
 
 module.exports = { parseSetCommand };

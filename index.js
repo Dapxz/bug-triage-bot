@@ -1,11 +1,22 @@
 require('dotenv').config();
 const Lark = require('@larksuiteoapi/node-sdk');
 const { parseSetCommand } = require('./commandParser');
-const { resolveJiraKey, updateJiraFields, linkJiraIssue } = require('./jira');
+const {
+  resolveJiraKey,
+  updateJiraFields,
+  linkJiraIssue,
+  getIssueEditorData,
+  updateJiraFieldsById,
+} = require('./jira');
 const { FIELD_MAP } = require('./fieldMap');
-const { buildMultiFieldPickerCard } = require('./cardBuilder');
+const {
+  CLEAR_OPTION_VALUE,
+  buildMultiFieldPickerCard,
+  buildFullEditorCard,
+  buildStatusCard,
+} = require('./cardBuilder');
 
-const cardSessions = new Map(); // cardId -> { jiraKey, totalFields, filled: {} }
+const cardSessions = new Map(); // cardId -> session state
 
 const baseConfig = {
   appId: process.env.LARK_APP_ID,
@@ -60,8 +71,8 @@ wsClient.start({
         }
 
         const lower = commandText.toLowerCase();
-        const isSet = lower.startsWith('set');
-        const isLink = lower.startsWith('link');
+        const isSet = /^set(\s|$)/.test(lower);
+        const isLink = /^link(\s|$)/.test(lower);
 
         // "find jira link" style search -- never triggered by set/link commands
         const isJiraSearchIntent =
@@ -125,30 +136,30 @@ wsClient.start({
         }
 
         if (isSet) {
-          const { fields, fieldsNeedingPicker } = parseSetCommand(commandText);
+          const { explicitIssueKey, fields, fieldsNeedingPicker } = parseSetCommand(commandText);
 
           const pickerFields = fieldsNeedingPicker.filter((k) => {
             const def = FIELD_MAP[k];
             return def && (def.type === 'select' || def.type === 'priority');
           });
 
-          if (Object.keys(fields).length === 0 && pickerFields.length === 0) {
-            await reply(message.message_id, USAGE);
-            return;
-          }
-
-          const jiraKeys = await resolveJiraKey(client, message.chat_id, message.thread_id, {
-            excludeMessageId: message.message_id,
-          });
+          const jiraKeys = explicitIssueKey
+            ? [explicitIssueKey]
+            : await resolveJiraKey(client, message.chat_id, message.thread_id, {
+                excludeMessageId: message.message_id,
+              });
 
           if (jiraKeys.length === 0) {
-            await reply(message.message_id, '❌ Could not find Jira issue in this thread.');
+            await reply(
+              message.message_id,
+              '❌ Could not identify a Jira issue key in this thread. Please provide the issue key (e.g. `@Bug Triage Bot set GIBR-10504`) or post the Jira link in this thread.'
+            );
             return;
           }
           if (jiraKeys.length > 1) {
             await reply(
               message.message_id,
-              `⚠️ Found multiple Jira links in this thread, can't tell which one to update:\n` +
+              `⚠️ Found multiple Jira links in this thread, please specify one (e.g. \`set ${jiraKeys[0]}\`):\n` +
                 jiraKeys.map((k) => `${process.env.JIRA_BASE_URL}/browse/${k}`).join('\n')
             );
             return;
@@ -156,7 +167,38 @@ wsClient.start({
 
           const jiraKey = jiraKeys[0];
 
-          // 1. Text fields are written to Jira immediately
+          // Bare `set` or `set <KEY>` -> full pre-populated 12-field editor form
+          if (Object.keys(fields).length === 0 && pickerFields.length === 0) {
+            const editorData = await getIssueEditorData(jiraKey);
+            if (!editorData.success) {
+              const errMsg =
+                editorData.status === 404
+                  ? `❌ Jira issue **${jiraKey}** was not found.`
+                  : `❌ Failed to load Jira issue **${jiraKey}**: ${JSON.stringify(editorData.error)}`;
+              await reply(message.message_id, errMsg);
+              return;
+            }
+
+            const { card, cardId } = buildFullEditorCard(editorData);
+            cardSessions.set(cardId, {
+              type: 'full_editor',
+              status: 'open',
+              jiraKey,
+              messageId: message.message_id,
+              initiatorOpenId: message.sender?.sender_id?.open_id || null,
+              fields: editorData.fields,
+              originalValues: editorData.originalValues,
+              originalLabels: editorData.originalLabels,
+            });
+
+            await client.im.message.reply({
+              path: { message_id: message.message_id },
+              data: { msg_type: 'interactive', content: JSON.stringify(card) },
+            });
+            return;
+          }
+
+          // Legacy inline `set` with `key : value` lines
           if (Object.keys(fields).length > 0) {
             const result = await updateJiraFields(jiraKey, fields);
             const replyText = result.success
@@ -166,7 +208,7 @@ wsClient.start({
             await reply(message.message_id, replyText);
           }
 
-          // 2. Dropdown fields -> ONE interactive card with all dropdowns
+          // Legacy `set` with specific dropdown field names
           if (pickerFields.length > 0) {
             const { card, cardId } = buildMultiFieldPickerCard(pickerFields, jiraKey);
             cardSessions.set(cardId, { jiraKey, totalFields: pickerFields, filled: {} });
@@ -185,10 +227,17 @@ wsClient.start({
       }
     },
 
-    // Fires when someone picks a value in a dropdown card
+    // Fires when someone interacts with a card button or dropdown
     'card.action.trigger': async (data) => {
       try {
-        const { fieldKey, jiraKey, cardId, totalFields } = data.action.value;
+        const actionValue = data.action?.value || {};
+
+        if (actionValue.action === 'submit' || actionValue.action === 'cancel') {
+          return await handleFullEditorAction(data, actionValue);
+        }
+
+        // Legacy multi-field dropdown card handler
+        const { fieldKey, jiraKey, cardId, totalFields } = actionValue;
         const selectedValue = data.action.option;
         console.log(`Card pick: ${jiraKey} ${fieldKey} = ${selectedValue}`);
 
@@ -204,12 +253,7 @@ wsClient.start({
           cardSessions.delete(cardId);
 
           const summary = totalFields.map((f) => `**${f}**: ${session.filled[f]}`).join('\n');
-          const completedCard = {
-            schema: '2.0',
-            config: { update_multi: true },
-            header: { title: { tag: 'plain_text', content: `✅ All fields set — ${jiraKey}` } },
-            body: { elements: [{ tag: 'markdown', content: summary }] },
-          };
+          const completedCard = buildStatusCard(`✅ All fields set — ${jiraKey}`, summary, 'green');
 
           return {
             toast: { type: 'success', content: 'All fields completed!' },
@@ -230,6 +274,200 @@ wsClient.start({
     },
   }),
 });
+
+function validateAndComputeChanges(session, rawFormValue) {
+  const formValue =
+    typeof rawFormValue === 'string' ? JSON.parse(rawFormValue || '{}') : rawFormValue || {};
+  const changes = {};
+  const validationErrors = [];
+
+  for (const field of session.fields) {
+    const rawSubmitted = formValue[field.id];
+    const origValue = session.originalValues[field.id] || '';
+    const origLabel = session.originalLabels[field.id] || '(empty)';
+
+    if (field.type === 'text') {
+      if (rawSubmitted === undefined) continue;
+      const submitted = typeof rawSubmitted === 'string' ? rawSubmitted.trim() : String(rawSubmitted).trim();
+      if (submitted === origValue) continue;
+
+      if (field.id === 'customfield_14334' && submitted !== '') {
+        const emailOk = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(submitted);
+        if (!emailOk) {
+          validationErrors.push(`Invalid email format for ${field.label}: "${submitted}"`);
+          continue;
+        }
+      }
+
+      changes[field.id] = {
+        label: field.label,
+        payloadValue: submitted === '' ? null : submitted,
+        oldLabel: origLabel,
+        newLabel: submitted === '' ? '(cleared)' : submitted,
+      };
+      continue;
+    }
+
+    // Select, priority, or user (assignee)
+    if (rawSubmitted === undefined || rawSubmitted === '') {
+      continue;
+    }
+
+    const submitted = String(rawSubmitted);
+    if (submitted === CLEAR_OPTION_VALUE) {
+      if (!origValue) continue; // Already empty
+      changes[field.id] = {
+        label: field.label,
+        payloadValue: null,
+        oldLabel: origLabel,
+        newLabel: field.type === 'user' ? 'Unassigned' : '(cleared)',
+      };
+      continue;
+    }
+
+    if (submitted === origValue) continue;
+
+    const matchedOption = field.options.find((opt) => opt.id === submitted);
+    if (!matchedOption) {
+      validationErrors.push(`Invalid option selected for ${field.label}.`);
+      continue;
+    }
+
+    changes[field.id] = {
+      label: field.label,
+      payloadValue: field.type === 'user' ? { accountId: submitted } : { id: submitted },
+      oldLabel: origLabel,
+      newLabel: matchedOption.label,
+    };
+  }
+
+  return { changes, validationErrors };
+}
+
+async function handleFullEditorAction(data, actionValue) {
+  const { action, cardId } = actionValue;
+  const session = cardSessions.get(cardId);
+
+  if (!session) {
+    return {
+      toast: { type: 'error', content: 'This form session has expired. Please run @Bug Triage Bot set again.' },
+    };
+  }
+
+  const operatorOpenId = data.operator?.open_id;
+  if (session.initiatorOpenId && operatorOpenId && operatorOpenId !== session.initiatorOpenId) {
+    return {
+      toast: { type: 'error', content: 'Only the user who opened this form can submit or cancel it.' },
+    };
+  }
+
+  if (session.status === 'submitting') {
+    return { toast: { type: 'info', content: 'Submission is already in progress...' } };
+  }
+  if (session.status === 'submitted') {
+    return { toast: { type: 'info', content: 'This form has already been submitted.' } };
+  }
+  if (session.status === 'cancelled') {
+    return { toast: { type: 'info', content: 'This editing session was already cancelled.' } };
+  }
+
+  if (action === 'cancel') {
+    session.status = 'cancelled';
+    const cancelledCard = buildStatusCard(
+      `Cancelled — ${session.jiraKey}`,
+      'Jira field update cancelled. No changes were made.',
+      'grey'
+    );
+    try {
+      await reply(session.messageId, 'Jira field update cancelled. No changes were made.');
+    } catch (err) {
+      console.error('Failed to send cancel confirmation message:', err.message);
+    }
+    return {
+      toast: { type: 'info', content: 'Jira field update cancelled. No changes were made.' },
+      card: { type: 'raw', data: cancelledCard },
+    };
+  }
+
+  // Submit flow
+  session.status = 'submitting';
+  const { changes, validationErrors } = validateAndComputeChanges(session, data.action?.form_value);
+
+  if (validationErrors.length > 0) {
+    session.status = 'open';
+    return {
+      toast: { type: 'error', content: validationErrors[0] },
+    };
+  }
+
+  const changedIds = Object.keys(changes);
+  if (changedIds.length === 0) {
+    session.status = 'submitted';
+    const noChangeCard = buildStatusCard(
+      `No Changes — ${session.jiraKey}`,
+      `No fields were modified for **${session.jiraKey}**.`,
+      'blue'
+    );
+    return {
+      toast: { type: 'info', content: 'No changes detected.' },
+      card: { type: 'raw', data: noChangeCard },
+    };
+  }
+
+  const result = await updateJiraFieldsById(session.jiraKey, changes);
+
+  if (result.success) {
+    session.status = 'submitted';
+    const summaryLines = result.succeeded.map(
+      (id) => `• **${changes[id].label}**: ${changes[id].oldLabel} → ${changes[id].newLabel}`
+    );
+    const updatedCard = buildStatusCard(
+      `✅ Updated — ${session.jiraKey}`,
+      `Successfully updated Jira fields for **${session.jiraKey}**.\n\n${summaryLines.join('\n')}`,
+      'green'
+    );
+    try {
+      await reply(session.messageId, `Successfully updated Jira fields for ${session.jiraKey}.`);
+    } catch (err) {
+      console.error('Failed to send success confirmation message:', err.message);
+    }
+    return {
+      toast: { type: 'success', content: `Successfully updated Jira fields for ${session.jiraKey}.` },
+      card: { type: 'raw', data: updatedCard },
+    };
+  }
+
+  // Partial or full failure: allow user to adjust and retry or cancel
+  session.status = 'open';
+  const failedLines = result.failed.map((f) => `• **${f.label}**: ${f.reason}`);
+  const succeededLines = (result.succeeded || []).map((id) => `• **${changes[id].label}**`);
+
+  const failureDetails = [
+    `❌ Failed to update some or all fields for **${session.jiraKey}**:`,
+    ...failedLines,
+  ];
+  if (succeededLines.length > 0) {
+    failureDetails.push('', '✅ Successfully updated:', ...succeededLines);
+  }
+  if (result.errorMessages?.length > 0) {
+    failureDetails.push('', result.errorMessages.join('\n'));
+  }
+
+  try {
+    await reply(session.messageId, failureDetails.join('\n'));
+  } catch (err) {
+    console.error('Failed to send error confirmation message:', err.message);
+  }
+
+  return {
+    toast: {
+      type: 'error',
+      content: result.partial
+        ? `Updated ${result.succeeded.length} field(s), but ${result.failed.length} failed.`
+        : `Failed to update ${session.jiraKey}.`,
+    },
+  };
+}
 
 console.log('🚀 Bug Triage set-bot started — listening for @mentions in threads');
 

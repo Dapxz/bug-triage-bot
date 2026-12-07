@@ -120,7 +120,25 @@ const FIELD_MAP = {
     },
   },
 
+  'release ttr': { id: 'customfield_45233', type: 'select', options: {} },
+  'product ttr': { id: 'customfield_45235', type: 'select', options: {} },
+  'bug turnaround time (tat)': { id: 'customfield_45236', type: 'select', options: {} },
   'labels': { id: 'labels', type: 'labels' },
 };
 
-module.exports = { FIELD_MAP };
+// Ordered list of fields for the full Jira issue editor form.
+const EDITOR_FIELDS = [
+  { key: 'bug_sources', label: 'Bug Sources', id: 'customfield_43694', type: 'select', clearable: true },
+  { key: 'priority', label: 'Priority', id: 'priority', type: 'priority', clearable: false },
+  { key: 'pod_name', label: 'POD Name', id: 'customfield_14493', type: 'select', clearable: true },
+  { key: 'stream_name', label: 'Stream Name', id: 'customfield_41786', type: 'select', clearable: true },
+  { key: 'platform_type', label: 'Platform Type', id: 'customfield_14491', type: 'select', clearable: true },
+  { key: 'bug_category', label: 'Bug Category', id: 'customfield_14490', type: 'select', clearable: true },
+  { key: 'device', label: 'Device', id: 'customfield_14332', type: 'text', clearable: true },
+  { key: 'reporter_email', label: 'Reporter Email', id: 'customfield_14334', type: 'text', clearable: true },
+  { key: 'release_ttr', label: 'Release TTR', id: 'customfield_45233', type: 'select', clearable: true },
+  { key: 'product_ttr', label: 'Product TTR', id: 'customfield_45235', type: 'select', clearable: true },
+  { key: 'bug_tat', label: 'Bug Turnaround Time (TAT)', id: 'customfield_45236', type: 'select', clearable: true },
+];
+
+module.exports = { FIELD_MAP, EDITOR_FIELDS };

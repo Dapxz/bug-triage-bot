@@ -1,6 +1,15 @@
 require('dotenv').config();
 const axios = require('axios');
-const { FIELD_MAP } = require('./fieldMap');
+const { FIELD_MAP, EDITOR_FIELDS } = require('./fieldMap');
+
+function jiraConfig(withContentType = false) {
+  const headers = { Accept: 'application/json' };
+  if (withContentType) headers['Content-Type'] = 'application/json';
+  return {
+    auth: { username: process.env.JIRA_EMAIL, password: process.env.JIRA_API_TOKEN },
+    headers,
+  };
+}
 
 // Bug cards live in this Jira project (e.g. GIBR-10504). Keys from other
 // projects (e.g. PRE-1045 task cards) are ignored unless the message says
@@ -182,4 +191,243 @@ async function linkJiraIssue(fromKey, toKey) {
   }
 }
 
-module.exports = { resolveJiraKey, updateJiraFields, linkJiraIssue };
+function extractCurrentFieldValue(fieldDef, raw) {
+  if (raw === null || raw === undefined) return { value: '', label: '' };
+
+  switch (fieldDef.type) {
+    case 'select':
+      return { value: raw.id ? String(raw.id) : '', label: raw.value || '' };
+    case 'priority':
+      return { value: raw.id ? String(raw.id) : '', label: raw.name || '' };
+    case 'text':
+      return { value: typeof raw === 'string' ? raw : String(raw), label: typeof raw === 'string' ? raw : String(raw) };
+    case 'user':
+      return { value: raw.accountId ? String(raw.accountId) : '', label: raw.displayName || '' };
+    default:
+      return { value: '', label: '' };
+  }
+}
+
+function buildFieldOptions(fieldDef, editMetaFields, assignableUsers, current) {
+  if (fieldDef.type === 'text') return [];
+
+  if (fieldDef.type === 'user') {
+    const seen = new Set();
+    const options = [];
+
+    // Ensure current assignee is always selectable even if outside the first page of assignable users.
+    if (current.value) {
+      seen.add(current.value);
+      options.push({ id: current.value, label: current.label || current.value });
+    }
+
+    for (const user of assignableUsers) {
+      if (!user?.accountId || seen.has(user.accountId)) continue;
+      if (user.active === false || (user.accountType && user.accountType !== 'atlassian')) continue;
+      seen.add(user.accountId);
+      options.push({ id: user.accountId, label: user.displayName || user.accountId });
+      if (options.length >= 20) break;
+    }
+
+    return options;
+  }
+
+  const metaField = editMetaFields?.[fieldDef.id];
+  const allowed = Array.isArray(metaField?.allowedValues) ? metaField.allowedValues : [];
+  const seen = new Set();
+  let options = [];
+
+  for (const item of allowed) {
+    const id = item?.id !== undefined ? String(item.id) : '';
+    const label = String(item?.value ?? item?.name ?? id).trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    options.push({ id, label });
+  }
+
+  // Jira instances often have dozens of legacy/migrated priorities; keep standard P0-P5 (+ current) to stay within Lark card element limits.
+  if (fieldDef.type === 'priority' && options.length > 10) {
+    const standard = options.filter((o) => /^P[0-5]$/i.test(o.label) || o.id === current.value);
+    if (standard.length > 0) {
+      options = standard;
+    }
+  }
+
+  // Fallback to static options if editmeta returned none (e.g. restricted screen metadata)
+  if (options.length === 0) {
+    const staticEntry = Object.values(FIELD_MAP).find((f) => f.id === fieldDef.id && f.options);
+    if (staticEntry) {
+      for (const [label, id] of Object.entries(staticEntry.options)) {
+        if (!seen.has(String(id))) {
+          seen.add(String(id));
+          options.push({ id: String(id), label });
+        }
+      }
+    }
+  }
+
+  if (current.value && !seen.has(current.value)) {
+    options.unshift({ id: current.value, label: current.label || current.value });
+  }
+
+  return options;
+}
+
+async function getIssueEditorData(issueKey) {
+  const fieldIds = EDITOR_FIELDS.map((f) => f.id).join(',');
+  const baseUrl = process.env.JIRA_BASE_URL;
+
+  try {
+    const [issueRes, editMetaRes] = await Promise.all([
+      axios.get(`${baseUrl}/rest/api/3/issue/${issueKey}?fields=${encodeURIComponent(fieldIds)}`, jiraConfig()),
+      axios.get(`${baseUrl}/rest/api/3/issue/${issueKey}/editmeta`, jiraConfig()),
+    ]);
+
+    const rawFields = issueRes.data?.fields || {};
+    const editMetaFields = editMetaRes.data?.fields || {};
+
+    const originalValues = {};
+    const originalLabels = {};
+    const editorFields = EDITOR_FIELDS.map((fieldDef) => {
+      const current = extractCurrentFieldValue(fieldDef, rawFields[fieldDef.id]);
+      originalValues[fieldDef.id] = current.value;
+      originalLabels[fieldDef.id] = current.label;
+
+      const options = buildFieldOptions(fieldDef, editMetaFields, [], current);
+      const editable = fieldDef.id in editMetaFields;
+
+      return {
+        ...fieldDef,
+        currentValue: current.value,
+        currentLabel: current.label,
+        options,
+        editable,
+      };
+    });
+
+    return {
+      success: true,
+      issueKey,
+      fields: editorFields,
+      originalValues,
+      originalLabels,
+    };
+  } catch (err) {
+    return {
+      success: false,
+      status: err.response?.status,
+      error: err.response?.data || err.message,
+    };
+  }
+}
+
+function formatJiraError(err) {
+  const data = err.response?.data;
+  if (!data) return err.message;
+  const parts = [];
+  if (Array.isArray(data.errorMessages) && data.errorMessages.length > 0) {
+    parts.push(...data.errorMessages);
+  }
+  if (data.errors && typeof data.errors === 'object') {
+    for (const [k, v] of Object.entries(data.errors)) {
+      parts.push(`${k}: ${v}`);
+    }
+  }
+  return parts.length > 0 ? parts.join('; ') : JSON.stringify(data);
+}
+
+async function putJiraIssueFields(issueKey, fieldsPayload) {
+  return axios.put(
+    `${process.env.JIRA_BASE_URL}/rest/api/3/issue/${issueKey}`,
+    { fields: fieldsPayload },
+    jiraConfig(true)
+  );
+}
+
+async function updateJiraFieldsById(issueKey, changes) {
+  const fieldIds = Object.keys(changes);
+  if (fieldIds.length === 0) {
+    return { success: true, succeeded: [], failed: [] };
+  }
+
+  const fieldsPayload = {};
+  for (const fieldId of fieldIds) {
+    fieldsPayload[fieldId] = changes[fieldId].payloadValue;
+  }
+
+  try {
+    await putJiraIssueFields(issueKey, fieldsPayload);
+    return { success: true, succeeded: fieldIds, failed: [] };
+  } catch (err) {
+    const errData = err.response?.data;
+    const fieldErrors = errData?.errors && typeof errData.errors === 'object' ? errData.errors : null;
+
+    if (fieldErrors && Object.keys(fieldErrors).length > 0) {
+      const failed = [];
+      const retryPayload = {};
+      const retryIds = [];
+
+      for (const fieldId of fieldIds) {
+        if (fieldErrors[fieldId]) {
+          failed.push({
+            fieldId,
+            label: changes[fieldId].label,
+            reason: fieldErrors[fieldId],
+          });
+        } else {
+          retryPayload[fieldId] = changes[fieldId].payloadValue;
+          retryIds.push(fieldId);
+        }
+      }
+
+      if (retryIds.length > 0) {
+        try {
+          await putJiraIssueFields(issueKey, retryPayload);
+          return {
+            success: false,
+            partial: true,
+            succeeded: retryIds,
+            failed,
+            errorMessages: errData.errorMessages || [],
+          };
+        } catch (retryErr) {
+          return {
+            success: false,
+            partial: false,
+            succeeded: [],
+            failed,
+            error: formatJiraError(retryErr),
+          };
+        }
+      }
+
+      return {
+        success: false,
+        partial: false,
+        succeeded: [],
+        failed,
+        errorMessages: errData.errorMessages || [],
+      };
+    }
+
+    return {
+      success: false,
+      partial: false,
+      succeeded: [],
+      failed: fieldIds.map((fieldId) => ({
+        fieldId,
+        label: changes[fieldId].label,
+        reason: formatJiraError(err),
+      })),
+      error: formatJiraError(err),
+    };
+  }
+}
+
+module.exports = {
+  resolveJiraKey,
+  updateJiraFields,
+  linkJiraIssue,
+  getIssueEditorData,
+  updateJiraFieldsById,
+};
