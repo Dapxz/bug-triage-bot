@@ -1,0 +1,16 @@
+{
+  "name": "bug-triage-set-bot",
+  "version": "1.0.0",
+  "description": "Lark bot: set Jira fields / link cards from a Lark thread via @mention commands and interactive dropdown cards",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.72.0",
+    "axios": "^1.7.0",
+    "dotenv": "^16.4.5"
+  }
+}
