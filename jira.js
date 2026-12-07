@@ -424,10 +424,41 @@ async function updateJiraFieldsById(issueKey, changes) {
   }
 }
 
+async function addJiraComment(issueKey, commentText) {
+  const paragraphs = commentText.split(/\r?\n/).map((line) => ({
+    type: 'paragraph',
+    content: line.length > 0 ? [{ type: 'text', text: line }] : [],
+  }));
+
+  const payload = {
+    body: {
+      type: 'doc',
+      version: 1,
+      content: paragraphs,
+    },
+  };
+
+  try {
+    const res = await axios.post(
+      `${process.env.JIRA_BASE_URL}/rest/api/3/issue/${issueKey}/comment`,
+      payload,
+      jiraConfig(true)
+    );
+    return { success: true, commentId: res.data?.id };
+  } catch (err) {
+    return {
+      success: false,
+      status: err.response?.status,
+      error: formatJiraError(err),
+    };
+  }
+}
+
 module.exports = {
   resolveJiraKey,
   updateJiraFields,
   linkJiraIssue,
   getIssueEditorData,
   updateJiraFieldsById,
+  addJiraComment,
 };

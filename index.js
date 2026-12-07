@@ -1,12 +1,13 @@
 require('dotenv').config();
 const Lark = require('@larksuiteoapi/node-sdk');
-const { parseSetCommand } = require('./commandParser');
+const { parseSetCommand, parseCommentCommand } = require('./commandParser');
 const {
   resolveJiraKey,
   updateJiraFields,
   linkJiraIssue,
   getIssueEditorData,
   updateJiraFieldsById,
+  addJiraComment,
 } = require('./jira');
 const { FIELD_MAP } = require('./fieldMap');
 const {
@@ -71,11 +72,13 @@ wsClient.start({
         }
 
         const lower = commandText.toLowerCase();
-        const isSet = /^set(\s|$)/.test(lower);
+        const isComment = /^(?:set\s+)?comment(\s|$)/.test(lower);
+        const isSet = !isComment && /^set(\s|$)/.test(lower);
         const isLink = /^link(\s|$)/.test(lower);
 
-        // "find jira link" style search -- never triggered by set/link commands
+        // "find jira link" style search -- never triggered by set/link/comment commands
         const isJiraSearchIntent =
+          !isComment &&
           !isSet &&
           !isLink &&
           lower.includes('jira') &&
@@ -132,6 +135,54 @@ wsClient.start({
           }
 
           await reply(message.message_id, msg);
+          return;
+        }
+
+        if (isComment) {
+          const { explicitIssueKey, commentText } = parseCommentCommand(commandText);
+          if (!commentText) {
+            await reply(
+              message.message_id,
+              '❌ Please provide a comment.\nExample: `@Bug Triage Bot comment This issue is marked as invalid...`'
+            );
+            return;
+          }
+
+          const jiraKeys = explicitIssueKey
+            ? [explicitIssueKey]
+            : await resolveJiraKey(client, message.chat_id, message.thread_id, {
+                excludeMessageId: message.message_id,
+              });
+
+          if (jiraKeys.length === 0) {
+            await reply(
+              message.message_id,
+              '❌ Could not identify a Jira issue key in this thread. Please provide one (e.g. `@Bug Triage Bot comment GIBR-10504 ...`).'
+            );
+            return;
+          }
+          if (jiraKeys.length > 1) {
+            await reply(
+              message.message_id,
+              `⚠️ Found multiple Jira links in this thread, please specify one (e.g. \`comment ${jiraKeys[0]} ...\`):\n` +
+                jiraKeys.map((k) => `${process.env.JIRA_BASE_URL}/browse/${k}`).join('\n')
+            );
+            return;
+          }
+
+          const jiraKey = jiraKeys[0];
+          const result = await addJiraComment(jiraKey, commentText);
+          if (result.success) {
+            await reply(
+              message.message_id,
+              `✅ Comment added to **${jiraKey}**\n${process.env.JIRA_BASE_URL}/browse/${jiraKey}`
+            );
+          } else {
+            await reply(
+              message.message_id,
+              `❌ Failed to add comment to **${jiraKey}**: ${result.error}`
+            );
+          }
           return;
         }
 
