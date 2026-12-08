@@ -7,6 +7,7 @@ const {
   linkJiraIssue,
   getIssueEditorData,
   updateJiraFieldsById,
+  transitionJiraIssue,
   addJiraComment,
 } = require('./jira');
 const { FIELD_MAP } = require('./fieldMap');
@@ -460,7 +461,26 @@ async function handleFullEditorAction(data, actionValue) {
     };
   }
 
-  const result = await updateJiraFieldsById(session.jiraKey, changes);
+  const { status: statusChange, ...fieldChanges } = changes;
+  const result =
+    Object.keys(fieldChanges).length > 0
+      ? await updateJiraFieldsById(session.jiraKey, fieldChanges)
+      : { success: true, succeeded: [], failed: [] };
+
+  if (statusChange) {
+    const transitionResult = await transitionJiraIssue(session.jiraKey, statusChange.payloadValue.id);
+    if (transitionResult.success) {
+      result.succeeded.push('status');
+    } else {
+      result.success = false;
+      result.failed.push({
+        fieldId: 'status',
+        label: statusChange.label,
+        reason: transitionResult.reason,
+      });
+    }
+    result.partial = result.succeeded.length > 0 && result.failed.length > 0;
+  }
 
   if (result.success) {
     session.status = 'submitted';

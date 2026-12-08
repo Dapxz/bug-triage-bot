@@ -274,36 +274,65 @@ function buildFieldOptions(fieldDef, editMetaFields, assignableUsers, current) {
 }
 
 async function getIssueEditorData(issueKey) {
-  const fieldIds = EDITOR_FIELDS.map((f) => f.id).join(',');
+  const fieldIds = [...EDITOR_FIELDS.map((f) => f.id), 'status'].join(',');
   const baseUrl = process.env.JIRA_BASE_URL;
 
   try {
-    const [issueRes, editMetaRes] = await Promise.all([
+    const [issueRes, editMetaRes, transitionsRes] = await Promise.all([
       axios.get(`${baseUrl}/rest/api/3/issue/${issueKey}?fields=${encodeURIComponent(fieldIds)}`, jiraConfig()),
       axios.get(`${baseUrl}/rest/api/3/issue/${issueKey}/editmeta`, jiraConfig()),
+      axios.get(`${baseUrl}/rest/api/3/issue/${issueKey}/transitions`, jiraConfig()),
     ]);
 
     const rawFields = issueRes.data?.fields || {};
     const editMetaFields = editMetaRes.data?.fields || {};
+    const transitions = transitionsRes.data?.transitions || [];
 
     const originalValues = {};
     const originalLabels = {};
-    const editorFields = EDITOR_FIELDS.map((fieldDef) => {
-      const current = extractCurrentFieldValue(fieldDef, rawFields[fieldDef.id]);
-      originalValues[fieldDef.id] = current.value;
-      originalLabels[fieldDef.id] = current.label;
 
-      const options = buildFieldOptions(fieldDef, editMetaFields, [], current);
-      const editable = fieldDef.id in editMetaFields;
+    const currentStatusName = rawFields.status?.name || '(unknown)';
+    const currentStatusValue = '__current_status__';
+    originalValues.status = currentStatusValue;
+    originalLabels.status = currentStatusName;
 
-      return {
-        ...fieldDef,
-        currentValue: current.value,
-        currentLabel: current.label,
-        options,
-        editable,
-      };
-    });
+    const statusOptions = [
+      { id: currentStatusValue, label: currentStatusName },
+      ...transitions.map((t) => ({
+        id: t.id,
+        label: t.to?.name || t.name,
+      })),
+    ];
+
+    const statusField = {
+      id: 'status',
+      label: 'Status',
+      type: 'select',
+      currentValue: currentStatusValue,
+      currentLabel: currentStatusName,
+      options: statusOptions,
+      editable: transitions.length > 0,
+    };
+
+    const editorFields = [
+      statusField,
+      ...EDITOR_FIELDS.map((fieldDef) => {
+        const current = extractCurrentFieldValue(fieldDef, rawFields[fieldDef.id]);
+        originalValues[fieldDef.id] = current.value;
+        originalLabels[fieldDef.id] = current.label;
+
+        const options = buildFieldOptions(fieldDef, editMetaFields, [], current);
+        const editable = fieldDef.id in editMetaFields;
+
+        return {
+          ...fieldDef,
+          currentValue: current.value,
+          currentLabel: current.label,
+          options,
+          editable,
+        };
+      }),
+    ];
 
     return {
       success: true,
@@ -424,6 +453,23 @@ async function updateJiraFieldsById(issueKey, changes) {
   }
 }
 
+async function transitionJiraIssue(issueKey, transitionId) {
+  const baseUrl = process.env.JIRA_BASE_URL;
+  try {
+    await axios.post(
+      `${baseUrl}/rest/api/3/issue/${issueKey}/transitions`,
+      { transition: { id: transitionId } },
+      jiraConfig(true)
+    );
+    return { success: true };
+  } catch (err) {
+    return {
+      success: false,
+      reason: formatJiraError(err),
+    };
+  }
+}
+
 async function addJiraComment(issueKey, commentText) {
   const paragraphs = commentText.split(/\r?\n/).map((line) => ({
     type: 'paragraph',
@@ -460,5 +506,6 @@ module.exports = {
   linkJiraIssue,
   getIssueEditorData,
   updateJiraFieldsById,
+  transitionJiraIssue,
   addJiraComment,
 };
