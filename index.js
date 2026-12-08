@@ -429,11 +429,6 @@ async function handleFullEditorAction(data, actionValue) {
       'Jira field update cancelled. No changes were made.',
       'grey'
     );
-    try {
-      await reply(session.messageId, 'Jira field update cancelled. No changes were made.');
-    } catch (err) {
-      console.error('Failed to send cancel confirmation message:', err.message);
-    }
     return {
       toast: { type: 'info', content: 'Jira field update cancelled. No changes were made.' },
       card: { type: 'raw', data: cancelledCard },
@@ -477,11 +472,6 @@ async function handleFullEditorAction(data, actionValue) {
       `Successfully updated Jira fields for **${session.jiraKey}**.\n\n${summaryLines.join('\n')}`,
       'green'
     );
-    try {
-      await reply(session.messageId, `Successfully updated Jira fields for ${session.jiraKey}.`);
-    } catch (err) {
-      console.error('Failed to send success confirmation message:', err.message);
-    }
     return {
       toast: { type: 'success', content: `Successfully updated Jira fields for ${session.jiraKey}.` },
       card: { type: 'raw', data: updatedCard },
@@ -504,11 +494,11 @@ async function handleFullEditorAction(data, actionValue) {
     failureDetails.push('', result.errorMessages.join('\n'));
   }
 
-  try {
-    await reply(session.messageId, failureDetails.join('\n'));
-  } catch (err) {
-    console.error('Failed to send error confirmation message:', err.message);
-  }
+  const errorCard = buildStatusCard(
+    `❌ Update failed — ${session.jiraKey}`,
+    failureDetails.join('\n'),
+    'red'
+  );
 
   return {
     toast: {
@@ -517,6 +507,7 @@ async function handleFullEditorAction(data, actionValue) {
         ? `Updated ${result.succeeded.length} field(s), but ${result.failed.length} failed.`
         : `Failed to update ${session.jiraKey}.`,
     },
+    card: { type: 'raw', data: errorCard },
   };
 }
 
